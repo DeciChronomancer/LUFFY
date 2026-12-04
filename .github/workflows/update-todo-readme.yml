@@ -1,0 +1,158 @@
+name: Update TODO README
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch to update
+        required: true
+        default: dev
+
+permissions:
+  contents: write
+
+jobs:
+  update-todo:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout target branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Update README TODO list from main-to-dev Python changes
+        run: |
+          python3 - <<'PY'
+          import difflib
+          import re
+          import subprocess
+          import tokenize
+          from pathlib import Path
+
+          ROOT = Path.cwd()
+          README = ROOT / "README.md"
+          TITLE = "### 📝 Complete TODO List"
+          BULLET_RE = re.compile(
+              r"^- \[([ xX])\] \*\*(?P<path>[^*]+):(?P<line>\d+)\*\* - (?P<msg>.*)$"
+          )
+
+          def git(*args, check=True):
+              return subprocess.run(
+                  ["git", *args], cwd=ROOT, text=True, capture_output=True, check=check
+              ).stdout.strip()
+
+          def normalize_message(msg: str) -> str:
+              return re.sub(r"\s+", " ", msg.strip()).strip()
+
+          def parse_py_todos(path: str):
+              todos = []
+              with tokenize.open(ROOT / path) as fh:
+                  tokens = list(tokenize.generate_tokens(fh.readline))
+              for tok in tokens:
+                  if tok.type == tokenize.COMMENT and "TODO" in tok.string:
+                      text = tok.string.lstrip("#").strip()
+                      text = re.sub(r"^TODO\s*:?\s*", "", text)
+                      text = normalize_message(text)
+                      todos.append({"line": tok.start[0], "msg": text})
+              return todos
+
+          def update_bullet_line(raw: str, new_line: int) -> str:
+              return re.sub(
+                  r"(\*\*[^*]+:)\d+(\*\*)",
+                  lambda m: f"{m.group(1)}{new_line}{m.group(2)}",
+                  raw,
+                  count=1,
+              )
+
+          def format_bullet(path: str, todo: dict) -> str:
+              return f"- [ ] **{path}:{todo['line']}** - {todo['msg']}\n"
+
+          all_py = git("ls-files", "*.py").splitlines()
+          print(f"Tracked Python files: {len(all_py)}")
+
+          git("fetch", "--no-tags", "origin", "main")
+          changed = git(
+              "diff", "--name-only", "--diff-filter=ACMR", "origin/main...HEAD", "--"
+          )
+          changed_py = [p for p in changed.splitlines() if p.endswith(".py")]
+          print("Changed Python files:", changed_py)
+          if not changed_py:
+              print("No Python file changes; README unchanged.")
+              raise SystemExit(0)
+
+          lines = README.read_text(encoding="utf-8").splitlines(keepends=True)
+          start = next(i for i, line in enumerate(lines) if line.strip() == TITLE)
+          end = next(
+              (i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")),
+              len(lines),
+          )
+          section = lines[start:end]
+
+          bullet_indices = [i for i, line in enumerate(section) if BULLET_RE.match(line)]
+          if not bullet_indices:
+              raise RuntimeError("No README TODO bullets found under title")
+          first_bullet = bullet_indices[0]
+          last_bullet = bullet_indices[-1]
+
+          old_by_path = {}
+          unchanged = []
+          for idx in bullet_indices:
+              raw = section[idx]
+              m = BULLET_RE.match(raw)
+              rec = {
+                  "path": m.group("path"),
+                  "line": int(m.group("line")),
+                  "msg": m.group("msg"),
+                  "raw": raw,
+              }
+              if rec["path"] in changed_py:
+                  old_by_path.setdefault(rec["path"], []).append(rec)
+              else:
+                  unchanged.append(rec)
+
+          merged = []
+          for path in changed_py:
+              old = old_by_path.get(path, [])
+              new = parse_py_todos(path)
+              print(f"{path}: {len(old)} README entries -> {len(new)} code TODOs")
+              matcher = difflib.SequenceMatcher(
+                  a=[normalize_message(r["msg"]) for r in old],
+                  b=[normalize_message(t["msg"]) for t in new],
+                  autojunk=False,
+              )
+              for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+                  if tag == "equal":
+                      for oi, ni in zip(range(i1, i2), range(j1, j2)):
+                          raw = update_bullet_line(old[oi]["raw"], new[ni]["line"])
+                          merged.append((path, new[ni]["line"], raw))
+                  elif tag in ("insert", "replace"):
+                      for ni in range(j1, j2):
+                          merged.append((path, new[ni]["line"], format_bullet(path, new[ni])))
+                  # delete: old README entry is removed because TODO no longer exists
+
+          all_bullets = [(r["path"], r["line"], r["raw"]) for r in unchanged] + merged
+          all_bullets.sort(key=lambda x: (x[0], x[1]))
+
+          prefix = section[:first_bullet]
+          suffix = section[last_bullet + 1 :]
+          new_section = prefix + [raw for _, _, raw in all_bullets] + suffix
+          new_lines = lines[:start] + new_section + lines[end:]
+          README.write_text("".join(new_lines), encoding="utf-8", newline="")
+
+          print(f"Total README TODO bullets after update: {len(all_bullets)}")
+          print("README.md updated.")
+          PY
+
+      - name: Commit and push README update
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md
+          if git diff --cached --quiet; then
+            echo "No README changes to commit."
+            exit 0
+          fi
+          git commit -m "docs: update TODO list after dev implementation"
+          git push origin HEAD:${{ inputs.ref }}
